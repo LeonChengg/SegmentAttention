@@ -1,0 +1,6 @@
+torch>=2.1.0
+transformers>=4.40.0
+# Required for teacher labeling (label_data.py):
+anthropic>=0.30.0
+# Optional for LoRA extension:
+# peft>=0.10.0
