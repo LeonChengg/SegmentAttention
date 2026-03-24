@@ -1,5 +1,34 @@
 """
-TeacherLabeler: use a large LLM (Claude) to generate relation labels for chunk pairs.
+TeacherLabeler: use a large LLM to generate relation labels for chunk pairs.
+
+Supported providers
+-------------------
+The provider is auto-detected from the model name:
+
+  Model prefix      Provider    Credential
+  ──────────────    ────────    ──────────────────────────────
+  "gpt-"            OpenAI      OPENAI_API_KEY env var
+  "claude-"         Anthropic   ANTHROPIC_API_KEY env var
+  anything else     Local HF    HuggingFace model on local GPU
+
+Examples:
+    TeacherLabeler(model="claude-opus-4-6")                        # Anthropic API
+    TeacherLabeler(model="gpt-5-mini")                             # OpenAI API
+    TeacherLabeler(model="meta-llama/Llama-3-70B-Instruct")        # local GPU (fp16)
+    TeacherLabeler(model="meta-llama/Llama-3-70B-Instruct",
+                   load_in_4bit=True)                              # local GPU (4-bit)
+
+Local model notes
+-----------------
+* The model is loaded once at construction and reused for all pairs.
+* `device_map="auto"` distributes across all visible GPUs automatically.
+* 4-bit quantization (~40 GB → ~20 GB for 70B) requires `bitsandbytes`:
+      pip install bitsandbytes
+* For local models, soft labels are derived from the logits of the first
+  generated token (tokens "0", "1", "2") rather than by asking for JSON —
+  this is more reliable and costs no extra inference pass.
+* max_workers is automatically set to 1 for local models (GPU serialises
+  generation; threading would cause CUDA OOM errors).
 
 Label schema
 ------------
@@ -10,44 +39,41 @@ For each directed pair (chunk_j, chunk_i) where j < i in document order:
     2 = prerequisite — chunk j must be understood before chunk i makes sense
                        (chunk j is a prerequisite for chunk i)
 
-Usage
------
-    from teacher import TeacherLabeler
-    from segment_attention.tasks.chunk_relation import directed_pairs
-
-    labeler = TeacherLabeler(model="claude-opus-4-6", cache_path="cache/labels.json")
-    chunks = ["Intro paragraph...", "Background section...", "Methods..."]
-    pairs  = directed_pairs(len(chunks))
-    labels = labeler.label_document(chunks, pairs)
-    # labels: list of ints, one per pair in directed_pairs order
-
 Soft labels (for KL training)
 ------------------------------
-When `return_soft=True`, the labeler returns a list of [3] float arrays
-(probability distributions over classes) in addition to the hard label.
-This is achieved by asking the model to give confidence scores.
-
-Caching
--------
-Results are persisted to a JSON file keyed by (para_i_hash, para_j_hash) so
-repeated calls skip the API. The cache is updated incrementally after each call.
-
-Concurrency
------------
-`label_document()` uses a ThreadPoolExecutor to issue multiple API calls in
-parallel. Set `max_workers` according to your API rate limits.
+When `return_soft=True` the labeler also returns a probability distribution [3]
+over the three classes.  For API models this is obtained by prompting for JSON;
+for local models it is read directly from the first-token logits — one forward
+pass yields both the hard label and the distribution.
 """
 
 import hashlib
 import json
 import logging
+import os
 import re
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 log = logging.getLogger(__name__)
+
+
+def _detect_provider(model: str) -> str:
+    """
+    Detect provider from model name.
+      "gpt-*"    → openai
+      "claude-*" → anthropic
+      else       → local  (HuggingFace model loaded on local GPU)
+    """
+    m = model.lower()
+    if m.startswith("gpt-"):
+        return "openai"
+    if m.startswith("claude-"):
+        return "anthropic"
+    return "local"
 
 # Relation class names for prompts and logging
 RELATION_NAMES = {0: "independent", 1: "entail", 2: "prerequisite"}
@@ -60,14 +86,18 @@ def _hash_text(text: str) -> str:
 
 class TeacherLabeler:
     """
-    Query a large LLM (Claude via Anthropic SDK) to label chunk-pair relations.
+    Query a large LLM to label chunk-pair relations.
+
+    Provider is auto-detected from the model name (see module docstring).
 
     Args:
-        model:       Anthropic model ID, e.g. "claude-opus-4-6"
-        max_workers: thread-pool size for concurrent API calls
-        cache_path:  optional path to a JSON file for persistent caching
-        max_retries: number of retries on API errors before giving up (returns 0)
-        retry_delay: seconds between retries
+        model:        Model ID — Anthropic, OpenAI, or any HuggingFace path/name.
+        max_workers:  Thread-pool size for API calls.  Forced to 1 for local models.
+        cache_path:   Optional JSON file for persistent result caching.
+        max_retries:  API retries before defaulting to label 0.
+        retry_delay:  Seconds between retries.
+        load_in_4bit: Load local model in 4-bit (requires bitsandbytes).
+        load_in_8bit: Load local model in 8-bit (requires bitsandbytes).
     """
 
     SYSTEM_PROMPT = (
@@ -103,25 +133,48 @@ class TeacherLabeler:
         cache_path: Optional[Path] = None,
         max_retries: int = 3,
         retry_delay: float = 2.0,
+        load_in_4bit: bool = False,
+        load_in_8bit: bool = False,
     ):
-        try:
-            import anthropic
-            self._client = anthropic.Anthropic()
-        except ImportError as e:
-            raise ImportError(
-                "The 'anthropic' package is required for TeacherLabeler.\n"
-                "Install it with: pip install anthropic"
-            ) from e
-
         self.model = model
-        self.max_workers = max_workers
+        self.provider = _detect_provider(model)
         self.max_retries = max_retries
         self.retry_delay = retry_delay
+        self._sample_print_remaining = 3   # print first 3 live API calls as samples
+
+        # Local models run sequentially on GPU — threading gains nothing
+        self.max_workers = 1 if self.provider == "local" else max_workers
+
+        if self.provider == "openai":
+            try:
+                from openai import OpenAI
+                self._client = OpenAI(api_key=os.environ.get("OPENAI_API_KEY"))
+            except ImportError as e:
+                raise ImportError(
+                    "The 'openai' package is required for GPT models.\n"
+                    "Install it with: pip install openai"
+                ) from e
+            log.info(f"TeacherLabeler: using OpenAI model '{model}'")
+
+        elif self.provider == "anthropic":
+            try:
+                import anthropic
+                self._client = anthropic.Anthropic()
+            except ImportError as e:
+                raise ImportError(
+                    "The 'anthropic' package is required for Claude models.\n"
+                    "Install it with: pip install anthropic"
+                ) from e
+            log.info(f"TeacherLabeler: using Anthropic model '{model}'")
+
+        else:  # local HuggingFace model
+            self._load_local_model(model, load_in_4bit, load_in_8bit)
 
         # Load persistent cache from disk (or start empty)
         self.cache_path = Path(cache_path) if cache_path is not None else None
         self._cache: Dict[str, int] = {}
         self._soft_cache: Dict[str, List[float]] = {}
+        self._cache_lock = threading.Lock()  # protects both dicts and disk writes
         if self.cache_path and self.cache_path.exists():
             with open(self.cache_path, "r") as f:
                 saved = json.load(f)
@@ -131,6 +184,20 @@ class TeacherLabeler:
 
     # ── Low-level API calls ───────────────────────────────────────────────────
 
+    def _maybe_print_sample(self, messages: list, response) -> None:
+        with self._cache_lock:
+            if self._sample_print_remaining <= 0:
+                return
+            if response is None:
+                # First call: print input and decrement counter
+                self._sample_print_remaining -= 1
+                print("\n--- GPT sample input ---")
+                for m in messages:
+                    print(f"[{m['role']}] {m['content'][:300]}")
+            else:
+                # Second call: print output
+                print(f"--- GPT output: {response!r}\n", flush=True)
+
     def _build_user_message(self, para_a: str, para_b: str) -> str:
         """Construct the user turn for a single pair query."""
         return (
@@ -139,15 +206,123 @@ class TeacherLabeler:
             "Relation:"
         )
 
-    def _call_api(self, system: str, user: str) -> str:
-        """Send one API request and return the raw response text."""
-        import anthropic
+    # ── Local model setup ─────────────────────────────────────────────────────
 
+    def _load_local_model(self, model_name: str, load_in_4bit: bool, load_in_8bit: bool):
+        """Load a HuggingFace causal LM onto the local GPU(s)."""
+        try:
+            import torch
+            from transformers import AutoTokenizer, AutoModelForCausalLM, BitsAndBytesConfig
+        except ImportError as e:
+            raise ImportError(
+                "transformers and torch are required for local models.\n"
+                "Install with: pip install transformers torch"
+            ) from e
+
+        log.info(f"TeacherLabeler: loading local model '{model_name}' …")
+
+        self._local_tokenizer = AutoTokenizer.from_pretrained(
+            model_name, use_fast=True
+        )
+        if self._local_tokenizer.pad_token is None:
+            self._local_tokenizer.pad_token = self._local_tokenizer.eos_token
+
+        # Quantization config (requires bitsandbytes)
+        quant_cfg = None
+        if load_in_4bit or load_in_8bit:
+            try:
+                quant_cfg = BitsAndBytesConfig(
+                    load_in_4bit=load_in_4bit,
+                    load_in_8bit=load_in_8bit,
+                )
+            except Exception as e:
+                raise ImportError(
+                    "bitsandbytes is required for 4-bit/8-bit quantization.\n"
+                    "Install with: pip install bitsandbytes"
+                ) from e
+
+        self._local_model = AutoModelForCausalLM.from_pretrained(
+            model_name,
+            device_map="auto",           # spreads across all visible GPUs
+            torch_dtype=torch.float16,   # ignored when quantizing
+            quantization_config=quant_cfg,
+        )
+        self._local_model.eval()
+
+        # Pre-compute token IDs for "0", "1", "2" (used for soft labels)
+        self._class_token_ids = [
+            self._local_tokenizer.encode(str(k), add_special_tokens=False)[-1]
+            for k in range(3)
+        ]
+        bits = "4-bit" if load_in_4bit else ("8-bit" if load_in_8bit else "fp16")
+        log.info(f"Local model loaded ({bits}, device_map=auto)")
+
+    def _get_local_label_and_probs(self, para_a: str, para_b: str) -> Tuple[int, List[float]]:
+        """
+        Single forward pass through the local model.
+
+        Returns both the hard label (argmax of class-token logits) and the soft
+        probability distribution [P(0), P(1), P(2)] — at no extra cost compared
+        to generating just the hard label.
+
+        The soft distribution is derived from the logits of the first generated
+        token, restricted to the three class tokens ("0", "1", "2") and then
+        softmaxed.  This is more reliable than asking the model to output JSON.
+        """
+        import torch
+
+        messages = [
+            {"role": "system", "content": self.SYSTEM_PROMPT},
+            {"role": "user",   "content": self._build_user_message(para_a, para_b)},
+        ]
+        prompt_ids = self._local_tokenizer.apply_chat_template(
+            messages,
+            tokenize=True,
+            add_generation_prompt=True,
+            return_tensors="pt",
+        ).to(self._local_model.device)
+
+        with torch.no_grad():
+            out = self._local_model.generate(
+                prompt_ids,
+                max_new_tokens=4,        # "0" / "1" / "2" fits in 1-2 tokens
+                do_sample=False,
+                output_scores=True,
+                return_dict_in_generate=True,
+                pad_token_id=self._local_tokenizer.pad_token_id,
+            )
+
+        # ── Soft label from first-token class logits ──────────────────────────
+        first_token_logits = out.scores[0][0]  # [vocab_size]
+        class_logits = first_token_logits[self._class_token_ids]  # [3]
+        probs = torch.softmax(class_logits, dim=0).tolist()
+
+        # ── Hard label from generated text ────────────────────────────────────
+        gen_ids = out.sequences[0, prompt_ids.shape[1]:]
+        gen_text = self._local_tokenizer.decode(gen_ids, skip_special_tokens=True).strip()
+        match = re.search(r"[012]", gen_text)
+        hard = int(match.group()) if match else int(class_logits.argmax().item())
+
+        return hard, probs
+
+    # ── API dispatch ──────────────────────────────────────────────────────────
+
+    def _call_api(self, system: str, user: str, max_tokens: int = 8) -> str:
+        """Dispatch to the provider-specific API call."""
+        if self.provider == "openai":
+            return self._call_openai(system, user, max_tokens=max_tokens)
+        if self.provider == "local":
+            # Should not be called directly for local — use _get_local_label_and_probs
+            raise RuntimeError("Use _get_local_label_and_probs for local models.")
+        return self._call_anthropic(system, user, max_tokens=max_tokens)
+
+    def _call_anthropic(self, system: str, user: str, max_tokens: int = 8) -> str:
+        import anthropic
         for attempt in range(self.max_retries):
             try:
                 msg = self._client.messages.create(
                     model=self.model,
-                    max_tokens=32,
+                    max_tokens=max_tokens,
                     system=system,
                     messages=[{"role": "user", "content": user}],
                 )
@@ -159,7 +334,72 @@ class TeacherLabeler:
                     log.warning("Rate limit hit after retries; defaulting to 0.")
                     return "0"
             except Exception as exc:
-                log.warning(f"API error (attempt {attempt+1}): {exc}")
+                log.warning(f"Anthropic API error (attempt {attempt+1}): {exc}")
+                if attempt < self.max_retries - 1:
+                    time.sleep(self.retry_delay)
+                else:
+                    return "0"
+        return "0"
+
+    def _call_openai(self, system: str, user: str, max_tokens: int = 32) -> str:
+        import openai
+        for attempt in range(self.max_retries):
+            try:
+                # Newer models (o-series, gpt-5-*) sometimes ignore the system
+                # role and return empty content.  On the first attempt use the
+                # standard system+user split; on retries fall back to embedding
+                # the instructions directly in the user message.
+                if attempt == 0:
+                    messages = [
+                        {"role": "system", "content": system},
+                        {"role": "user",   "content": user},
+                    ]
+                else:
+                    # Merge system into user — works on all models
+                    messages = [
+                        {"role": "user", "content": f"{system}\n\n{user}"},
+                    ]
+
+                self._maybe_print_sample(messages, response=None)  # print input first
+                resp = self._client.chat.completions.create(
+                    model=self.model,
+                    max_completion_tokens=max_tokens,
+                    messages=messages,
+                )
+                choice  = resp.choices[0]
+                content = choice.message.content  # may be None for reasoning models
+
+                if content is None:
+                    refusal = getattr(choice.message, "refusal", None)
+                    log.warning(
+                        f"OpenAI returned None content "
+                        f"(finish_reason={choice.finish_reason!r}, "
+                        f"refusal={refusal!r}); retrying with merged prompt."
+                    )
+                    if attempt < self.max_retries - 1:
+                        time.sleep(self.retry_delay)
+                        continue
+                    return "0"
+
+                content = content.strip()
+                if not content:
+                    raise RuntimeError(
+                        f"OpenAI returned empty content "
+                        f"(finish_reason={choice.finish_reason!r}). "
+                        f"Check max_tokens or model availability and rerun."
+                    )
+
+                self._maybe_print_sample(messages, response=content)  # print output
+                return content
+
+            except openai.RateLimitError:
+                if attempt < self.max_retries - 1:
+                    time.sleep(self.retry_delay * (attempt + 1))
+                else:
+                    log.warning("Rate limit hit after retries; defaulting to 0.")
+                    return "0"
+            except Exception as exc:
+                log.warning(f"OpenAI API error (attempt {attempt+1}): {exc}")
                 if attempt < self.max_retries - 1:
                     time.sleep(self.retry_delay)
                 else:
@@ -178,11 +418,12 @@ class TeacherLabeler:
         """Parse a JSON probability distribution from the model response."""
         try:
             obj = json.loads(response)
-            probs = obj.get("probs", [])
-            if len(probs) == 3:
-                total = sum(probs)
-                if total > 0:
-                    return [p / total for p in probs]
+            if isinstance(obj, dict):
+                probs = obj.get("probs", [])
+                if len(probs) == 3:
+                    total = sum(probs)
+                    if total > 0:
+                        return [p / total for p in probs]
         except (json.JSONDecodeError, TypeError):
             pass
         # Try extracting three floats with regex as fallback
@@ -220,26 +461,55 @@ class TeacherLabeler:
         """
         cache_key = f"{_hash_text(para_a)}_{_hash_text(para_b)}"
 
-        # Hard label
-        if cache_key not in self._cache:
-            user = self._build_user_message(para_a, para_b)
-            response = self._call_api(self.SYSTEM_PROMPT, user)
-            self._cache[cache_key] = self._parse_hard(response)
-            self._save_cache()
+        if self.provider == "local":
+            # Single forward pass gives both hard label and soft probs
+            with self._cache_lock:
+                already_cached = cache_key in self._cache
+            if not already_cached:
+                hard, probs = self._get_local_label_and_probs(para_a, para_b)
+                with self._cache_lock:
+                    self._cache[cache_key] = hard
+                    self._soft_cache[cache_key] = probs
+                    self._save_cache()
+            with self._cache_lock:
+                label = self._cache[cache_key]
+                soft  = self._soft_cache[cache_key]
+            if not return_soft:
+                return label
+            return label, soft
 
-        label = self._cache[cache_key]
+        # ── API providers (Anthropic / OpenAI) ───────────────────────────────
+        with self._cache_lock:
+            hard_cached = cache_key in self._cache
+        if not hard_cached:
+            # API call outside the lock — I/O should not block other threads
+            user     = self._build_user_message(para_a, para_b)
+            response = self._call_api(self.SYSTEM_PROMPT, user, max_tokens=1024)
+            hard_val = self._parse_hard(response)
+            with self._cache_lock:
+                self._cache[cache_key] = hard_val
+                self._save_cache()
+
+        with self._cache_lock:
+            label = self._cache[cache_key]
 
         if not return_soft:
             return label
 
-        # Soft labels
-        if cache_key not in self._soft_cache:
-            user = self._build_user_message(para_a, para_b)
-            response = self._call_api(self.SOFT_SYSTEM_PROMPT, user)
-            self._soft_cache[cache_key] = self._parse_soft(response)
-            self._save_cache()
+        with self._cache_lock:
+            soft_cached = cache_key in self._soft_cache
+        if not soft_cached:
+            user     = self._build_user_message(para_a, para_b)
+            response = self._call_api(self.SOFT_SYSTEM_PROMPT, user, max_tokens=1024)
+            soft_val = self._parse_soft(response)
+            with self._cache_lock:
+                self._soft_cache[cache_key] = soft_val
+                self._save_cache()
 
-        return label, self._soft_cache[cache_key]
+        with self._cache_lock:
+            soft = self._soft_cache[cache_key]
+
+        return label, soft
 
     # ── Document-level batching ───────────────────────────────────────────────
 
@@ -355,8 +625,11 @@ class TeacherLabeler:
     # ── Cache persistence ─────────────────────────────────────────────────────
 
     def _save_cache(self) -> None:
+        """Persist cache to disk.  Must be called while holding self._cache_lock."""
         if self.cache_path is None:
             return
         self.cache_path.parent.mkdir(parents=True, exist_ok=True)
+        # Take a shallow copy so json.dump iterates a stable snapshot
+        snapshot = {"hard": dict(self._cache), "soft": dict(self._soft_cache)}
         with open(self.cache_path, "w") as f:
-            json.dump({"hard": self._cache, "soft": self._soft_cache}, f)
+            json.dump(snapshot, f)

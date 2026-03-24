@@ -254,8 +254,8 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Train paragraph ordering model")
 
     # Model
-    parser.add_argument("--model", default="meta-llama/Llama-3.2-1B",
-                        help="HuggingFace backbone model name")
+    parser.add_argument("--model", default="/mnt/raid0hdd1/liang/models/Llama-3.2-1B-Instruct",
+                        help="HuggingFace backbone model name or local path")
     parser.add_argument("--num-slots", type=int, default=4,
                         help="K: slot vectors per paragraph")
     parser.add_argument("--seg-dim", type=int, default=512,
@@ -280,7 +280,7 @@ if __name__ == "__main__":
     parser.add_argument("--epochs", type=int, default=10)
     parser.add_argument("--lr", type=float, default=1e-4)
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
-    parser.add_argument("--save-path", default=None,
+    parser.add_argument("--save-path", default="/mnt/raid0hdd1/liang/trained_model/base_model.pt",
                         help="Path to save best model checkpoint (.pt)")
 
     main(parser.parse_args())

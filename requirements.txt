@@ -1,6 +1,18 @@
-torch>=2.1.0
+# ── Core (always required) ────────────────────────────────────────────────────
+torch>=2.2.0
 transformers>=4.40.0
-# Required for teacher labeling (label_data.py):
-anthropic>=0.30.0
-# Optional for LoRA extension:
+datasets>=2.18.0
+accelerate>=0.29.0          # device_map="auto" for multi-GPU and local teacher models
+
+# ── Teacher labeling — install the provider(s) you use ───────────────────────
+anthropic>=0.30.0            # Claude teacher  (--model claude-*)  ANTHROPIC_API_KEY
+openai>=1.20.0               # GPT teacher     (--model gpt-*)     OPENAI_API_KEY
+# Local HuggingFace teacher (--model meta-llama/...) needs only torch + transformers above
+
+# ── Local teacher model quantization (optional) ───────────────────────────────
+# Required only for --load-in-4bit / --load-in-8bit (Linux + CUDA only)
+bitsandbytes>=0.43.0
+
+# ── LoRA backbone fine-tuning (optional) ─────────────────────────────────────
+# Required only if calling backbone.enable_lora()
 # peft>=0.10.0
