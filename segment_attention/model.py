@@ -87,6 +87,12 @@ class SegmentAttentionModel(nn.Module):
         # Backbone (frozen): [B*N, T, D]
         hidden_states = self.backbone(input_ids, attention_mask)
 
+        # Cast to slot extractor dtype (backbone may output bfloat16 while
+        # the trainable layers are float32).
+        hidden_states = hidden_states.to(
+            dtype=next(self.slot_extractor.parameters()).dtype
+        )
+
         # Convert HF attention mask (1/0) to key_padding_mask (True = padding).
         key_padding_mask = attention_mask == 0  # [B*N, T]
 

@@ -112,7 +112,10 @@ class ParagraphOrderingDataset(Dataset):
                 line = line.strip()
                 if line:
                     doc = json.loads(line)
-                    texts.append(doc["text"])
+                    if "text" in doc:
+                        texts.append(doc["text"])
+                    elif "paragraphs" in doc:
+                        texts.append("\n\n".join(doc["paragraphs"]))
 
         return cls(
             texts=texts,

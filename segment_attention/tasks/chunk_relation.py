@@ -225,9 +225,10 @@ class ChunkDependencyModel(nn.Module):
         logits, pairs = self.relation_head(refined)
 
         result: Dict = {
-            "logits": logits,
-            "pairs": pairs,
+            "logits":       logits,
+            "pairs":        pairs,
             "attn_weights": attn_weights,
+            "refined":      refined,   # [B, N, d]  CDA-refined chunk representations
         }
 
         # MI proxy (always computed when attn_weights are available)

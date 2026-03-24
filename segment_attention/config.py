@@ -10,7 +10,7 @@ from dataclasses import dataclass, field
 @dataclass
 class ModelConfig:
     # ── Backbone ────────────────────────────────────────────────────────────
-    backbone_model: str = "meta-llama/Llama-3.2-1B"
+    backbone_model: str = "/mnt/raid0hdd1/liang/models/Llama-3.2-1B-Instruct"
     # Which hidden layer to extract: -1 = last_hidden_state (after final norm)
     # Set to an integer 0..n_layers to pull an intermediate layer instead.
     backbone_layer: int = -1
