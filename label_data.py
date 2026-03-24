@@ -155,7 +155,7 @@ if __name__ == "__main__":
     # Teacher model
     parser.add_argument("--model", default="claude-opus-4-6",
                         help="Anthropic model ID for labeling")
-    parser.add_argument("--backbone-model", default="meta-llama/Llama-3.2-1B",
+    parser.add_argument("--backbone-model", default="/mnt/raid0hdd1/liang/models/Llama-3.2-1B-Instruct",
                         help="HF tokenizer for chunking (must match training)")
     parser.add_argument("--soft-labels", action="store_true",
                         help="Also request soft probability labels (for KL training)")
