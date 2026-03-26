@@ -69,3 +69,11 @@ class ModelConfig:
     # ── Training loss weights ─────────────────────────────────────────────────
     kl_weight: float = 0.0    # weight on KL divergence from soft teacher labels (0=off)
     mi_weight: float = 0.0    # weight on mutual-information proxy loss (0=off)
+
+    # ── DAG subgraph selection ────────────────────────────────────────────────
+    dag_budget_ratio: float = 0.5  # fraction of paragraphs to keep
+    dag_lambda: float = 0.1  # edge coherence weight
+    dag_budget_weight: float = 1.0  # budget penalty weight
+    dag_gumbel_tau_start: float = 1.0
+    dag_gumbel_tau_end: float = 0.1
+    dag_task_mode: str = "qa"  # qa, nli, summarization

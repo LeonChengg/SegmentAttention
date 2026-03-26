@@ -1,6 +1,9 @@
 data/
+!segment_attention/data/
 AGENTS.md
 CLAUDE.md
+checkpoints
+output/
 
 # Byte-compiled / optimized / DLL files
 __pycache__/
