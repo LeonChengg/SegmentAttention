@@ -1,6 +1,6 @@
 # ── Core (always required) ────────────────────────────────────────────────────
 torch>=2.2.0
-transformers>=4.40.0
+transformers==4.57.6
 datasets>=2.18.0
 accelerate>=0.29.0          # device_map="auto" for multi-GPU and local teacher models
 
@@ -8,6 +8,9 @@ accelerate>=0.29.0          # device_map="auto" for multi-GPU and local teacher 
 anthropic>=0.30.0            # Claude teacher  (--model claude-*)  ANTHROPIC_API_KEY
 openai>=1.20.0               # GPT teacher     (--model gpt-*)     OPENAI_API_KEY
 # Local HuggingFace teacher (--model meta-llama/...) needs only torch + transformers above
+
+# ── Data download ─────────────────────────────────────────────────────────────
+gdown>=5.0.0                 # MuSiQue dataset from Google Drive
 
 # ── Local teacher model quantization (optional) ───────────────────────────────
 # Required only for --load-in-4bit / --load-in-8bit (Linux + CUDA only)

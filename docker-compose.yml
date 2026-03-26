@@ -1,0 +1,23 @@
+services:
+  segatt:
+    build:
+      context: .
+      args:
+        HF_TOKEN: ${HF_TOKEN:-}
+    container_name: segatt
+    shm_size: "16g"
+    volumes:
+      - .:/workspace/SegmentAttention
+      - ${MODELS_DIR:-/mnt/raid0hdd1/liang/models}:/workspace/models
+      - ${DATA_DIR:-./data}:/workspace/SegmentAttention/data
+      - ${OUTPUT_DIR:-./output}:/workspace/output
+    working_dir: /workspace/SegmentAttention
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+    stdin_open: true
+    tty: true

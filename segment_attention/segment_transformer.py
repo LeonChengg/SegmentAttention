@@ -18,13 +18,13 @@ in SegmentTransformer.get_freqs_for_sequence().
 """
 
 import math
-from typing import Optional
+from typing import Any, Dict, Optional
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from .rope import precompute_freqs_cis, apply_rotary_emb
+from .rope import RotaryEmbedding, RoPEOutput, apply_rotary_emb
 
 
 # ── Single attention layer ───────────────────────────────────────────────────
@@ -57,41 +57,29 @@ class SegmentAttention(nn.Module):
     def forward(
         self,
         x: torch.Tensor,
-        freqs_cis: torch.Tensor,
+        rope_out: RoPEOutput,
         attn_mask: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
-        """
-        Args:
-            x:         [B, S, D]           S = N * K
-            freqs_cis: [S, head_dim // 2]  paragraph-position RoPE frequencies
-            attn_mask: optional additive mask [S, S] or [B*H, S, S]
-
-        Returns:
-            out: [B, S, D]
-        """
         B, S, D = x.shape
         H, Dh = self.num_heads, self.head_dim
 
-        # Project and reshape to [B, H, S, Dh]
-        q = self.q_proj(x).reshape(B, S, H, Dh).transpose(1, 2)  # [B, H, S, Dh]
-        k = self.k_proj(x).reshape(B, S, H, Dh).transpose(1, 2)  # [B, H, S, Dh]
-        v = self.v_proj(x).reshape(B, S, H, Dh).transpose(1, 2)  # [B, H, S, Dh]
+        q = self.q_proj(x).reshape(B, S, H, Dh).transpose(1, 2)
+        k = self.k_proj(x).reshape(B, S, H, Dh).transpose(1, 2)
+        v = self.v_proj(x).reshape(B, S, H, Dh).transpose(1, 2)
 
-        # Apply RoPE to Q and K; V is left unchanged.
-        q, k = apply_rotary_emb(q, k, freqs_cis)  # [B, H, S, Dh] each
+        q, k = apply_rotary_emb(q, k, rope_out)
 
-        # Scaled dot-product attention.
         scale = math.sqrt(Dh)
-        scores = torch.matmul(q, k.transpose(-2, -1)) / scale  # [B, H, S, S]
+        scores = torch.matmul(q, k.transpose(-2, -1)) / scale
 
         if attn_mask is not None:
-            scores = scores + attn_mask  # additive mask (−inf for masked positions)
+            scores = scores + attn_mask
 
-        weights = F.softmax(scores, dim=-1)  # [B, H, S, S]
+        weights = F.softmax(scores, dim=-1)
         weights = self.attn_drop(weights)
 
-        out = torch.matmul(weights, v)              # [B, H, S, Dh]
-        out = out.transpose(1, 2).reshape(B, S, D)  # [B, S, D]
+        out = torch.matmul(weights, v)
+        out = out.transpose(1, 2).reshape(B, S, D)
         out = self.out_proj(out)
         return out
 
@@ -133,19 +121,10 @@ class SegmentTransformerLayer(nn.Module):
     def forward(
         self,
         x: torch.Tensor,
-        freqs_cis: torch.Tensor,
+        rope_out: RoPEOutput,
         attn_mask: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
-        """
-        Args:
-            x:         [B, S, D]
-            freqs_cis: [S, head_dim // 2]
-            attn_mask: optional additive mask
-
-        Returns:
-            x: [B, S, D]
-        """
-        x = x + self.attn(self.norm1(x), freqs_cis, attn_mask)
+        x = x + self.attn(self.norm1(x), rope_out, attn_mask)
         x = x + self.ffn(self.norm2(x))
         return x
 
@@ -178,6 +157,9 @@ class SegmentTransformer(nn.Module):
         dropout: float = 0.1,
         max_paragraphs: int = 256,
         num_slots: int = 4,
+        rope_theta: float = 10000.0,
+        rope_style: str = "interleave",
+        rope_scaling: Optional[Dict[str, Any]] = None,
     ):
         super().__init__()
         self.num_slots = num_slots
@@ -189,48 +171,35 @@ class SegmentTransformer(nn.Module):
         ])
         self.norm = nn.LayerNorm(hidden_dim)
 
-        # Precompute RoPE freqs for max_paragraphs paragraph positions.
-        # Shape: [max_paragraphs, head_dim // 2]  (complex)
-        freqs_cis = precompute_freqs_cis(self.head_dim, max_paragraphs)
-        self.register_buffer("freqs_cis", freqs_cis)
+        self.rope = RotaryEmbedding(
+            head_dim=self.head_dim,
+            max_seq_len=max_paragraphs,
+            base=rope_theta,
+            style=rope_style,
+            rope_scaling=rope_scaling,
+        )
 
-    def _get_freqs_for_sequence(self, num_paragraphs: int) -> torch.Tensor:
+    def _get_rope_for_sequence(self, num_paragraphs: int) -> RoPEOutput:
         """
-        Build the [N*K, head_dim//2] frequency tensor for a sequence of N
-        paragraphs with K slots each, where all K slots of paragraph i share
-        position i.
-
-        Args:
-            num_paragraphs: N
+        Build RoPE embeddings for N paragraphs × K slots, where all K slots
+        of paragraph i share position i.
 
         Returns:
-            freqs: complex tensor [N*K, head_dim // 2]
+            style="interleave": complex [N*K, head_dim//2]
+            style="half":       (cos, sin) each [N*K, head_dim]
         """
         K = self.num_slots
 
-        # Para positions: 0,1,...,N-1  → index into precomputed buffer
-        para_pos = torch.arange(num_paragraphs, device=self.freqs_cis.device)
+        # Paragraph positions: [0,0,..,1,1,..,…,N-1,N-1,..] with K repeats each
+        para_idx = torch.arange(num_paragraphs, device=self.rope.inv_freq.device)
+        positions = para_idx.unsqueeze(1).expand(-1, K).reshape(-1)  # [N*K]
 
-        # freqs_cis[para_pos]: [N, head_dim//2]
-        freqs = self.freqs_cis[para_pos]
-
-        # Tile: each paragraph position repeated K times → [N*K, head_dim//2]
-        # unsqueeze → [N, 1, head_dim//2]; expand → [N, K, head_dim//2]; reshape → [N*K, ...]
-        freqs = freqs.unsqueeze(1).expand(-1, K, -1).reshape(num_paragraphs * K, -1)
-        return freqs  # [N*K, head_dim // 2], complex
+        return self.rope(positions)
 
     def forward(self, x: torch.Tensor, num_paragraphs: int) -> torch.Tensor:
-        """
-        Args:
-            x:              [B, N*K, D]  flat slot sequence
-            num_paragraphs: N  (needed to look up correct RoPE positions)
-
-        Returns:
-            x: [B, N*K, D]  refined slot sequence (after final LayerNorm)
-        """
-        freqs_cis = self._get_freqs_for_sequence(num_paragraphs)  # [N*K, head_dim//2]
+        rope_out = self._get_rope_for_sequence(num_paragraphs)
 
         for layer in self.layers:
-            x = layer(x, freqs_cis)
+            x = layer(x, rope_out)
 
-        return self.norm(x)  # [B, N*K, D]
+        return self.norm(x)

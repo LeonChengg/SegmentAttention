@@ -65,6 +65,9 @@ class SegmentAttentionModel(nn.Module):
             dropout=config.seg_dropout,
             max_paragraphs=config.seg_max_paragraphs,
             num_slots=config.num_slots,
+            rope_theta=config.rope_theta,
+            rope_style=config.rope_style,
+            rope_scaling=config.rope_scaling,
         )
 
     # ── Subcomponent helpers ─────────────────────────────────────────────────

@@ -228,89 +228,84 @@ def download_novelqa(
     min_words: int = 500,
 ) -> tuple:
     """
-    Download NovelQA (NovelQA/NovelQA) from HuggingFace and write two JSONL files:
-      - docs_path : novel texts for dependency pre-training (same format as other corpora)
-      - qa_path   : QA pairs with evidence annotations for QA post-training
+    Download NovelQA (NovelQA/NovelQA) via huggingface_hub file API.
 
-    NovelQA contains 1,640 QA pairs from 65 public-domain novels (>50 k words each).
-    Each item has a question, 4 options (A–D), the correct answer, and evidence passages.
+    The HF datasets library cannot load this dataset (legacy loading script),
+    so we download individual files directly:
+      - Books/PublicDomain/*.txt  → novel texts for dependency pre-training
+      - Data/PublicDomain/*.json  → QA pairs (Question, Options; Answer/Evidence
+                                    only available in Demonstration/)
+      - bookmeta.json             → book ID ↔ title mapping
 
     Returns:
         (num_docs, num_qa_pairs)
     """
-    from datasets import load_dataset
+    from huggingface_hub import hf_hub_download, list_repo_tree
 
-    log.info("Loading NovelQA/NovelQA …")
+    REPO = "NovelQA/NovelQA"
+    log.info("Downloading NovelQA via huggingface_hub file API …")
+
     try:
-        ds = load_dataset("NovelQA/NovelQA", trust_remote_code=True)
+        repo_files = [
+            f.rfilename for f in list_repo_tree(REPO, repo_type="dataset", recursive=True)
+            if hasattr(f, "rfilename")
+        ]
     except Exception as exc:
-        log.error(f"Failed to load NovelQA/NovelQA: {exc}")
+        log.error(f"Failed to list NovelQA/NovelQA: {exc}")
         log.error(
             "If the dataset requires agreement to terms, visit "
             "https://huggingface.co/datasets/NovelQA/NovelQA and accept the license."
         )
         return 0, 0
 
-    # Collect all splits
-    from datasets import concatenate_datasets
-    splits = list(ds.values())
-    all_rows = concatenate_datasets(splits) if len(splits) > 1 else splits[0]
-    log.info(f"NovelQA: {len(all_rows)} rows across splits: {list(ds.keys())}")
+    book_files = sorted(f for f in repo_files if f.startswith("Books/PublicDomain/") and f.endswith(".txt"))
+    qa_files   = sorted(f for f in repo_files if f.startswith("Data/PublicDomain/") and f.endswith(".json"))
+    log.info(f"NovelQA: found {len(book_files)} book files, {len(qa_files)} QA files")
 
-    # Discover column names (dataset schema may evolve)
-    cols = set(all_rows.column_names)
-    log.info(f"NovelQA columns: {cols}")
+    meta_path = hf_hub_download(REPO, "bookmeta.json", repo_type="dataset")
+    with open(meta_path, "r", encoding="utf-8") as f:
+        bookmeta = json.load(f)
 
-    # ── Identify column names with fallbacks ──────────────────────────────────
-    def _find_col(candidates, cols):
-        for c in candidates:
-            if c in cols:
-                return c
-        return None
-
-    col_text      = _find_col(["text", "document", "content", "story"], cols)
-    col_doc_id    = _find_col(["doc_id", "id", "novel_id", "book_id", "title"], cols)
-    col_question  = _find_col(["question", "Question"], cols)
-    col_options   = _find_col(["options", "Options", "choices", "Choices"], cols)
-    col_answer    = _find_col(["answer", "Answer", "label", "gold_label"], cols)
-    col_evidences = _find_col(["evidences", "Evidences", "evidence", "Evidence"], cols)
-
-    docs: Dict[str, Dict] = {}    # doc_id → {"text": ..., "source": "novelqa"}
+    docs: Dict[str, Dict] = {}
     qa_records: List[Dict] = []
 
-    for row in all_rows:
-        doc_id = str(row[col_doc_id]) if col_doc_id else "unknown"
+    for bf in book_files:
+        bid = Path(bf).stem
+        local = hf_hub_download(REPO, bf, repo_type="dataset")
+        with open(local, "r", encoding="utf-8") as f:
+            raw_text = f.read()
 
-        # ── Document text ─────────────────────────────────────────────────────
-        raw_text = row.get(col_text, "") if col_text else ""
-        if raw_text and isinstance(raw_text, str) and doc_id not in docs:
-            text = clean_text(raw_text)
-            n_words = len(text.split())
-            n_paras = count_paragraphs(text)
-            if n_words >= min_words and n_paras >= min_paragraphs:
-                docs[doc_id] = {"source": "novelqa", "doc_id": doc_id, "text": text}
+        text = clean_text(raw_text)
+        if len(text.split()) < min_words or count_paragraphs(text) < min_paragraphs:
+            continue
 
-        # ── QA pair ───────────────────────────────────────────────────────────
-        question  = row.get(col_question,  "") if col_question  else ""
-        options   = row.get(col_options,   {}) if col_options   else {}
-        answer    = row.get(col_answer,    "") if col_answer    else ""
-        evidences = row.get(col_evidences, []) if col_evidences else []
+        title = bookmeta.get(bid, {}).get("title", bid)
+        docs[bid] = {"source": "novelqa", "doc_id": bid, "text": text}
+        log.debug(f"  {bid}: {title} ({len(text.split())} words)")
 
-        # Normalise options to {"A": ..., "B": ..., "C": ..., "D": ...}
-        if isinstance(options, list):
-            keys = ["A", "B", "C", "D"]
-            options = {keys[k]: v for k, v in enumerate(options) if k < len(keys)}
-        if isinstance(evidences, str):
-            evidences = [evidences]
+    for qf in qa_files:
+        bid = Path(qf).stem
+        if bid not in docs:
+            continue
+        local = hf_hub_download(REPO, qf, repo_type="dataset")
+        with open(local, "r", encoding="utf-8") as f:
+            qa_data = json.load(f)
 
-        if question and options:
-            qa_records.append({
-                "doc_id":    doc_id,
-                "question":  question,
-                "options":   options,
-                "answer":    str(answer),
-                "evidences": list(evidences) if evidences else [],
-            })
+        for qid, item in qa_data.items():
+            question = item.get("Question", "")
+            options  = item.get("Options", {})
+            answer   = item.get("Answer", "")
+            raw_ev   = item.get("Evidences", [])
+            evidences = [e.get("Evidence", "") for e in raw_ev if isinstance(e, dict)] if isinstance(raw_ev, list) else []
+
+            if question and options:
+                qa_records.append({
+                    "doc_id":    bid,
+                    "question":  question,
+                    "options":   options,
+                    "answer":    str(answer),
+                    "evidences": [e for e in evidences if e],
+                })
 
     doc_records = list(docs.values())
     log.info(
@@ -530,8 +525,8 @@ def download_musique(
     min_words: int = 100,
 ) -> tuple:
     """
-    Download MuSiQue (MuSiQue/musique): multi-hop QA with paragraph-level
-    supporting-fact annotations.
+    Download MuSiQue from Google Drive (StonyBrookNLP/musique): multi-hop QA
+    with paragraph-level supporting-fact annotations.
 
     Each example has a list of paragraphs, each tagged is_supporting=True/False.
     Supporting paragraphs become evidence markers — ideal for chunk retrieval
@@ -540,12 +535,48 @@ def download_musique(
     Returns (num_docs, num_qa_pairs).
     """
     import hashlib
-    from datasets import load_dataset, concatenate_datasets
+    import tempfile
+    import zipfile
 
-    log.info("Loading MuSiQue/musique …")
-    ds = load_dataset("MuSiQue/musique")
-    all_rows = concatenate_datasets(list(ds.values()))
-    log.info(f"MuSiQue: {len(all_rows)} rows")
+    try:
+        import gdown
+    except ImportError:
+        raise ImportError("gdown is required for MuSiQue download: pip install gdown")
+
+    GDRIVE_ID = "1tGdADlNjWFaHLeZZGShh2IRcpO6Lv24h"
+    log.info("Downloading MuSiQue from Google Drive (StonyBrookNLP/musique) …")
+
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        zip_path = Path(tmp_dir) / "musique_v1.0.zip"
+        gdown.download(id=GDRIVE_ID, output=str(zip_path), quiet=False)
+
+        if not zip_path.exists():
+            log.error("MuSiQue download failed — zip file not created.")
+            return 0, 0
+
+        log.info(f"Extracting {zip_path} …")
+        with zipfile.ZipFile(zip_path, "r") as zf:
+            zf.extractall(tmp_dir)
+
+        # Find JSONL data files (train + dev)
+        jsonl_files = sorted(Path(tmp_dir).rglob("musique_ans_v1.0_*.jsonl"))
+        if not jsonl_files:
+            # Fallback: look for any .jsonl files
+            jsonl_files = sorted(Path(tmp_dir).rglob("*.jsonl"))
+        if not jsonl_files:
+            log.error(f"No JSONL files found after extraction in {tmp_dir}")
+            return 0, 0
+
+        all_rows: List[Dict] = []
+        for jf in jsonl_files:
+            log.info(f"  reading {jf.name} …")
+            with open(jf, "r", encoding="utf-8") as f:
+                for line in f:
+                    line = line.strip()
+                    if line:
+                        all_rows.append(json.loads(line))
+
+    log.info(f"MuSiQue: {len(all_rows)} rows loaded from {len(jsonl_files)} files")
 
     docs: Dict[str, Dict] = {}
     qa_records: List[Dict] = []

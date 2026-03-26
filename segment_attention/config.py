@@ -5,6 +5,7 @@ All tuneable knobs live here so experiments can be run by swapping configs
 rather than touching model code.
 """
 from dataclasses import dataclass, field
+from typing import Any, Dict, Optional
 
 
 @dataclass
@@ -33,6 +34,22 @@ class ModelConfig:
     seg_dropout: float = 0.1
     # Used for RoPE buffer precomputation; set > max expected paragraphs.
     seg_max_paragraphs: int = 256
+
+    # ── RoPE configuration ───────────────────────────────────────────────────
+    # Base frequency for rotary position embeddings.
+    rope_theta: float = 10000.0
+    # Rotation style: "interleave" (complex-pair, used by LLaMA/DeepSeek V2)
+    # or "half" (split-half rotate_half, used by Qwen2/DeepSeek V3 default).
+    rope_style: str = "interleave"
+    # Optional scaling dict for long-context extrapolation. Supported keys:
+    #   {"type": "linear",      "factor": 2.0}
+    #   {"type": "ntk",         "factor": 2.0}        — static NTK-aware
+    #   {"type": "dynamic_ntk", "factor": 2.0}        — dynamic NTK (recomputes on overflow)
+    #   {"type": "yarn",        "factor": 2.0,
+    #    "attention_factor": 0.1,
+    #    "beta_fast": 32, "beta_slow": 1}              — YaRN (NTK-by-parts + attn scaling)
+    # None means no scaling (default).
+    rope_scaling: Optional[Dict[str, Any]] = None
 
     # ── Task ────────────────────────────────────────────────────────────────
     num_paragraphs: int = 8  # N paragraphs per document in training

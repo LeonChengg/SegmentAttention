@@ -84,19 +84,35 @@ SegmentAttention/
 
 ## Setup
 
+### Option A — Docker (recommended)
+
 ```bash
-# 1. Create environment
+# Build image (pass HF_TOKEN for gated datasets like NovelQA)
+HF_TOKEN=hf_your_token docker compose build
+
+# Start container (all GPUs, 16G shm, mounts project + models + output)
+HF_TOKEN=hf_your_token docker compose up -d
+
+# Enter container
+docker exec -it segatt bash
+```
+
+Volumes (configurable via env vars):
+
+| Mount | Default | Container path |
+|---|---|---|
+| Project | `.` | `/workspace/SegmentAttention` |
+| Models | `MODELS_DIR` or `/mnt/raid0hdd1/liang/models` | `/workspace/models` |
+| Data | `DATA_DIR` or `./data` | `/workspace/SegmentAttention/data` |
+| Output | `OUTPUT_DIR` or `./output` | `/workspace/output` |
+
+### Option B — Conda
+
+```bash
 conda create -n segatt python=3.11 -y
 conda activate segatt
-
-# 2. Install PyTorch (adjust cuda version as needed)
 pip install torch --index-url https://download.pytorch.org/whl/cu121
-
-# 3. Install dependencies
-pip install transformers datasets
-
-# Optional — for LoRA extension
-pip install peft
+pip install -r requirements.txt
 ```
 
 ---
@@ -137,6 +153,52 @@ The `paragraphs` list is already split and cleaned — the dataset reads it dire
 
 ## Training
 
+### Docker training (recommended)
+
+All commands below assume you are inside the container (`docker exec -it segatt bash`).
+Logs are redirected to `/workspace/output/` which persists on the host via the output volume mount.
+
+```bash
+# Phase 0 — paragraph ordering pre-training
+python train.py \
+  --model /workspace/models/Llama-3.2-1B-Instruct \
+  --data-path data/combined.jsonl \
+  --num-paragraphs 8 \
+  --max-chunk-tokens 256 \
+  --batch-size 2 \
+  --epochs 10 \
+  --save-path /workspace/output/base_model.pt \
+  2>&1 | tee /workspace/output/train_phase0.log
+
+# Phase 1+2 — dependency + QA training (requires labels from label_data.py)
+python train_dependency.py \
+  --model /workspace/models/Llama-3.2-1B-Instruct \
+  --base-checkpoint /workspace/output/base_model.pt \
+  --data-path data/combined.jsonl \
+  --labels-path data/labels.jsonl \
+  --qa-path data/combined_qa.jsonl \
+  --qa-docs-path data/combined.jsonl \
+  --num-paragraphs 8 \
+  --max-chunk-tokens 256 \
+  --batch-size 2 \
+  --epochs 10 \
+  --save-path /workspace/output/dep_model.pt \
+  2>&1 | tee /workspace/output/train_phase1.log
+```
+
+Or run from outside the container:
+
+```bash
+docker exec segatt bash -c 'python train.py \
+  --model /workspace/models/Llama-3.2-1B-Instruct \
+  --data-path data/combined.jsonl \
+  --num-paragraphs 8 \
+  --batch-size 2 \
+  --epochs 10 \
+  --save-path /workspace/output/base_model.pt \
+  2>&1 | tee /workspace/output/train_phase0.log'
+```
+
 ### Quick smoke test (synthetic data, no real corpus needed)
 
 ```bash
@@ -148,7 +210,7 @@ python train.py \
   --epochs 5
 ```
 
-### Train on downloaded data
+### Train on downloaded data (conda)
 
 ```bash
 python train.py \
